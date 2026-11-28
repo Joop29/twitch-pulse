@@ -108,6 +108,41 @@ a.tp-card:focus-visible {{ outline: 2px solid {ACCENT}; outline-offset: 2px; }}
 .tp-game {{ color: {ACCENT}; font-size: .8rem; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .tp-title {{ color: {INK_2}; font-size: .8rem; margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 
+.tp-delta {{
+  position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: 6px;
+  font-size: .74rem; font-weight: 800; color: #0b0b0b; background: #0ca30c;
+}}
+
+.tp-feed {{ display: flex; flex-direction: column; gap: 6px; }}
+.tp-row {{
+  display: grid; grid-template-columns: 56px 26px 1fr auto; gap: 10px; align-items: center;
+  background: {SURFACE}; border: 1px solid rgba(255,255,255,.06); border-radius: 10px; padding: 8px 12px;
+}}
+.tp-row .time {{ color: {MUTED}; font-size: .78rem; font-variant-numeric: tabular-nums; }}
+.tp-row .icon {{ font-size: 1rem; text-align: center; }}
+.tp-row .what {{ color: {INK_2}; font-size: .88rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }}
+.tp-row .what a {{ color: {INK} !important; font-weight: 700; text-decoration: none; }}
+.tp-row .what a:hover {{ color: {ACCENT} !important; text-decoration: underline; }}
+.tp-row .num {{ color: {INK}; font-weight: 700; font-size: .85rem; font-variant-numeric: tabular-nums; }}
+
+.tp-raid {{
+  display: grid; grid-template-columns: 1fr 34px 1fr auto; gap: 10px; align-items: center;
+  background: {SURFACE}; border: 1px solid rgba(255,255,255,.06); border-radius: 12px; padding: 10px 14px;
+}}
+.tp-raid .side a {{ color: {INK} !important; font-weight: 700; text-decoration: none; }}
+.tp-raid .side a:hover {{ color: {ACCENT} !important; text-decoration: underline; }}
+.tp-raid .side .sub {{ color: {MUTED}; font-size: .76rem; }}
+.tp-raid .arrow {{ color: {ACCENT}; font-size: 1.3rem; text-align: center; }}
+.tp-raid .meta {{ text-align: right; }}
+.tp-raid .meta .big {{ color: {INK}; font-weight: 800; }}
+.tp-pill {{
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: .7rem; font-weight: 700;
+  letter-spacing: .04em; text-transform: uppercase; margin-top: 3px;
+}}
+.tp-pill.high {{ background: rgba(12,163,12,.18); color: #3fcf3f; }}
+.tp-pill.medium {{ background: rgba(250,178,25,.16); color: #fab219; }}
+.tp-pill.low {{ background: rgba(137,135,129,.18); color: {INK_2}; }}
+
 .stTabs [data-baseweb="tab-list"] {{ gap: 6px; }}
 .stTabs [data-baseweb="tab"] {{ padding: 8px 14px; border-radius: 8px 8px 0 0; font-weight: 600; }}
 </style>
@@ -187,12 +222,26 @@ def section(title: str, note: str = "") -> None:
     )
 
 
-def channel_card(rank: int, row) -> str:
+def twitch_link(login, name) -> str:
+    """A safe <a> to a channel, or just the escaped name if the login looks wrong."""
+    login = str(login or "").lower()
+    label = html.escape(str(name or login))
+    if not SAFE_LOGIN.match(login):
+        return label
+    return f'<a href="https://www.twitch.tv/{login}" target="_blank" rel="noopener noreferrer">{label}</a>'
+
+
+def login_from_url(url) -> str:
+    return str(url or "").rsplit("/", 1)[-1]
+
+
+def channel_card(rank: int, row, delta: str = "") -> str:
     """One clickable channel card. Every value from Twitch is escaped before rendering."""
     login = str(row.user_login or "")
     if not SAFE_LOGIN.match(login):
         return ""
     url = f"https://www.twitch.tv/{login}"
+    delta_badge = f'<span class="tp-delta">{html.escape(delta)}</span>' if delta else ""
     thumb = row.thumbnail_url if isinstance(row.thumbnail_url, str) else ""
     if row.is_mature:
         media = '<div class="tp-placeholder">Mature stream: preview hidden</div>'
@@ -208,6 +257,7 @@ def channel_card(rank: int, row) -> str:
   <div class="tp-thumb">
     {media}
     <span class="tp-badge tp-rank">#{rank}</span>
+    {delta_badge}
     <span class="tp-badge tp-viewers">{short(row.viewer_count)} watching</span>
     <span class="tp-badge tp-uptime">{uptime(row.minutes_live)}</span>
   </div>
@@ -273,8 +323,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-live_tab, trends_tab, niche_tab, health_tab = st.tabs(
-    ["🔴  Live now", "📈  Trends", "🎯  Where to stream", "🩺  Pipeline health"]
+live_tab, rising_tab, raids_tab, trends_tab, niche_tab, health_tab = st.tabs(
+    ["🔴  Live now", "🚀  Rising", "🔀  Raids", "📈  Trends", "🎯  Where to stream",
+     "🩺  Pipeline health"]
 )
 
 # --- Live now -----------------------------------------------------------------------
@@ -360,6 +411,263 @@ with live_tab:
             ),
         },
     )
+
+# --- Rising -------------------------------------------------------------------------
+EVENT_KINDS = {
+    "went_live": ("🟢", "Went live"),
+    "went_offline": ("⚫", "Ended stream"),
+    "game_switch": ("🔀", "Switched game"),
+    "viewer_surge": ("📈", "Viewer surge"),
+}
+
+
+def event_row(e) -> str:
+    who = twitch_link(e.user_login, e.user_name)
+    game = f"<b>{html.escape(str(e.game_name))}</b>"
+    if e.event_type == "went_live":
+        what, num = f"{who} went live in {game}", short(e.viewers_after)
+    elif e.event_type == "went_offline":
+        what, num = f"{who} ended their {game} stream", short(e.viewers_before)
+    elif e.event_type == "game_switch":
+        prev = html.escape(str(e.prev_game_name))
+        what, num = f"{who} switched from {prev} to {game}", short(e.viewers_after)
+    else:
+        what = f"{who} surged {short(e.viewers_before)} → {short(e.viewers_after)} in {game}"
+        num = "+" + short(e.viewers_after - e.viewers_before)
+    icon = EVENT_KINDS[e.event_type][0]
+    when = pd.Timestamp(e.event_at).strftime("%H:%M")
+    return (
+        f'<div class="tp-row"><span class="time">{when}</span><span class="icon">{icon}</span>'
+        f'<span class="what">{what}</span><span class="num">{num}</span></div>'
+    )
+
+
+with rising_tab:
+    momentum = safe_query(
+        """
+        select user_login, user_name, channel_url, thumbnail_url, is_mature, game_name, title,
+               language, minutes_live, viewers_now as viewer_count, viewers_30m_ago, gain_30m,
+               gain_30m_pct, usual_viewers, previous_broadcasts, vs_usual
+        from marts.mart_channel_momentum
+        where viewers_30m_ago is not null
+        """
+    )
+    if momentum is None or momentum.empty:
+        st.info("Momentum needs about 30 minutes of snapshots. Check back soon.")
+    else:
+        mode = st.radio(
+            "Rank by", ["Most viewers gained", "Fastest growth (%)"],
+            horizontal=True, label_visibility="collapsed",
+        )
+        pool = momentum[(momentum.viewers_30m_ago >= 100) & (momentum.gain_30m > 0)]
+        rising = pool.sort_values("gain_30m" if mode.startswith("Most") else "gain_30m_pct",
+                                  ascending=False).head(12)
+        section("Fastest-growing channels", "Change over the last 30 minutes · 100+ viewers")
+        cards = "".join(
+            channel_card(i + 1, r, delta=f"▲ +{short(r.gain_30m)} ({r.gain_30m_pct:+.0f}%)")
+            for i, r in enumerate(rising.itertuples())
+        )
+        st.markdown(f'<div class="tp-grid">{cards}</div>', unsafe_allow_html=True)
+
+        section("Way above their usual", "Viewers now vs their average over earlier broadcasts")
+        above = momentum[(momentum.previous_broadcasts >= 2) & (momentum.vs_usual >= 1.5)]
+        if above.empty:
+            st.info(
+                "Builds up over a few days: a channel needs at least 2 earlier broadcasts on "
+                "record before we know what its usual audience is."
+            )
+        else:
+            st.dataframe(
+                above.sort_values("vs_usual", ascending=False).head(25)[
+                    ["channel_url", "game_name", "viewer_count", "usual_viewers", "vs_usual",
+                     "previous_broadcasts"]
+                ],
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "channel_url": st.column_config.LinkColumn(
+                        "Channel", display_text=r"https://www\.twitch\.tv/(.*)"
+                    ),
+                    "game_name": "Game",
+                    "viewer_count": st.column_config.NumberColumn("Now", format="%d"),
+                    "usual_viewers": st.column_config.NumberColumn("Usual", format="%d"),
+                    "vs_usual": st.column_config.NumberColumn("vs usual", format="%.1fx"),
+                    "previous_broadcasts": "Broadcasts on record",
+                },
+            )
+
+    section("What just happened", "Events found by comparing consecutive snapshots · 500+ viewers")
+    picked = st.multiselect(
+        "Event types", list(EVENT_KINDS), default=list(EVENT_KINDS),
+        format_func=lambda k: f"{EVENT_KINDS[k][0]} {EVENT_KINDS[k][1]}",
+    )
+    events = safe_query(
+        """
+        select event_type, event_at, user_login, user_name, game_name, prev_game_name,
+               viewers_before, viewers_after
+        from marts.fct_stream_events
+        where event_at >= now() - interval '6 hours'
+          and greatest(coalesce(viewers_before, 0), coalesce(viewers_after, 0)) >= 500
+        order by event_at desc, greatest(coalesce(viewers_before, 0),
+                                         coalesce(viewers_after, 0)) desc
+        limit 400
+        """
+    )
+    if events is None or events.empty:
+        st.info("No events yet. They appear once a few snapshots have been compared.")
+    else:
+        shown = events[events.event_type.isin(picked)].head(40)
+        rows = "".join(event_row(e) for e in shown.itertuples())
+        st.markdown(f'<div class="tp-feed">{rows}</div>', unsafe_allow_html=True)
+
+# --- Raids --------------------------------------------------------------------------
+
+
+def raid_row(r) -> str:
+    def side(url, name, game, extra):
+        return (
+            f'<div class="side">{twitch_link(login_from_url(url), name)}'
+            f'<div class="sub">{html.escape(str(game))} · {extra}</div></div>'
+        )
+
+    conf = r.confidence if r.confidence in ("high", "medium", "low") else "low"
+    return (
+        '<div class="tp-raid">'
+        + side(r.source_url, r.source_name, r.source_game,
+               f"ended with {short(r.source_viewers)}")
+        + '<div class="arrow">➜</div>'
+        + side(r.target_url, r.target_name, r.target_game,
+               f"{short(r.target_viewers_before)} → {short(r.target_viewers_after)}")
+        + f'<div class="meta"><div class="big">+{short(r.viewer_gain)}</div>'
+        f'<span class="tp-pill {conf}">{conf}</span>'
+        f'<div class="sub" style="color:{MUTED};font-size:.72rem">'
+        f'{pd.Timestamp(r.raid_at).strftime("%H:%M")} · {r.match_ratio:.0%} match</div></div>'
+        "</div>"
+    )
+
+
+with raids_tab:
+    st.markdown(
+        "Twitch doesn't publish raids, so these are **inferred**: a stream ends and, in the "
+        "same 5 minutes, another channel gains about that many viewers, far more than it "
+        "normally moves."
+    )
+    include_low = st.toggle("Include low-confidence matches (likely coincidences)", value=False)
+    raids = safe_query(
+        """
+        select raid_at, source_name, source_url, source_game, source_language, source_viewers,
+               target_name, target_url, target_game, target_language, target_viewers_before,
+               target_viewers_after, viewer_gain, target_typical_change, match_ratio,
+               signal_to_noise, confidence
+        from marts.fct_likely_raids
+        where raid_at >= now() - interval '7 days'
+        order by raid_at desc
+        """
+    )
+    if raids is not None and not include_low:
+        raids = raids[raids.confidence != "low"]
+
+    if raids is None or raids.empty:
+        st.info("No likely raids detected yet. They show up as streams end over time.")
+    else:
+        last_day = raids[raids.raid_at >= pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=24)]
+        biggest = raids.sort_values("viewer_gain", ascending=False).iloc[0]
+        most_raided = raids.target_name.value_counts()
+        kpis = [
+            ("Likely raids", f"{len(last_day):,}", "last 24 hours"),
+            ("Viewers moved", short(last_day.viewer_gain.sum()), "last 24 hours"),
+            ("Biggest raid", "+" + short(biggest.viewer_gain),
+             f"{html.escape(str(biggest.source_name))} ➜ {html.escape(str(biggest.target_name))}"),
+            ("Most raided", html.escape(str(most_raided.index[0])),
+             f"{most_raided.iloc[0]} raid{'s' if most_raided.iloc[0] != 1 else ''} in 7 days"),
+        ]
+        st.markdown(
+            '<div class="tp-kpis">'
+            + "".join(
+                f'<div class="tp-kpi"><div class="label">{label}</div>'
+                f'<div class="value">{value}</div><div class="note">{note}</div></div>'
+                for label, value, note in kpis
+            )
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+        top_flows = raids.sort_values("viewer_gain", ascending=False).head(15)
+        sources = list(dict.fromkeys(top_flows.source_name))
+        targets = list(dict.fromkeys(top_flows.target_name))
+        labels = sources + targets
+        fig = go.Figure(
+            go.Sankey(
+                arrangement="snap",
+                node=dict(
+                    label=labels,
+                    color=[ACCENT] * len(sources) + [SERIES[0]] * len(targets),
+                    pad=14, thickness=14, line=dict(width=0),
+                    hovertemplate="%{label}<br>%{value:,} viewers<extra></extra>",
+                ),
+                link=dict(
+                    source=[sources.index(s) for s in top_flows.source_name],
+                    target=[len(sources) + targets.index(t) for t in top_flows.target_name],
+                    value=top_flows.viewer_gain,
+                    color="rgba(144,133,233,0.30)",
+                    customdata=top_flows.match_ratio,
+                    hovertemplate=(
+                        "%{source.label} ➜ %{target.label}<br>%{value:,} viewers moved"
+                        "<br>%{customdata:.0%} match<extra></extra>"
+                    ),
+                ),
+                textfont=dict(color=INK, size=12),
+            )
+        )
+        section("Who sent viewers to whom", "Biggest raids this week · hover for details")
+        style_fig(fig, height=max(320, 34 * len(top_flows)))
+        st.plotly_chart(fig, use_container_width=True, config=CHART_CONFIG)
+
+        section("Recent raids", "Click a name to open the channel")
+        st.markdown(
+            '<div class="tp-feed">' + "".join(raid_row(r) for r in raids.head(25).itertuples())
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+        with st.expander("How raid detection works"):
+            st.markdown(
+                """
+1. **Find endings.** A stream with 100+ viewers is missing from the next *two* complete
+   snapshots (one missing snapshot could just be a dip below the 25-viewer cutoff).
+   Snapshots across a pipeline outage are never compared.
+2. **Find candidates.** Every other channel's viewer change over the same 5 minutes.
+   A candidate must gain at least 40% of the ending stream's audience and at least
+   10% of its own.
+3. **Filter out noise.** Big channels swing by thousands on their own. A candidate's gain
+   must be at least **3x its typical 5-minute change** over the previous half hour
+   (signal-to-noise).
+4. **Pick the best match.** Each ending gets its single best target, and each target is
+   credited to one source only.
+5. **Score confidence.** *High*: 70%+ match, signal-to-noise 5+, same language.
+   *Medium*: 55%+ match, signal-to-noise 3+, same language or game.
+   Everything else is *low*: with ~5,000 live channels, some channel gains a matching
+   number of viewers by pure chance.
+
+Logic lives in `transform/models/marts/fct_likely_raids.sql` and is covered by dbt unit tests.
+"""
+            )
+            st.dataframe(
+                raids,
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "raid_at": st.column_config.DatetimeColumn("When", format="MMM D, HH:mm"),
+                    "source_url": st.column_config.LinkColumn(
+                        "From", display_text=r"https://www\.twitch\.tv/(.*)"),
+                    "target_url": st.column_config.LinkColumn(
+                        "To", display_text=r"https://www\.twitch\.tv/(.*)"),
+                    "source_name": None,
+                    "target_name": None,
+                    "match_ratio": st.column_config.NumberColumn("Match", format="%.2f"),
+                    "signal_to_noise": st.column_config.NumberColumn("Signal/noise", format="%.1f"),
+                },
+            )
 
 # --- Trends -------------------------------------------------------------------------
 with trends_tab:

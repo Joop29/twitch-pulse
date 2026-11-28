@@ -4,8 +4,44 @@ A streaming data pipeline that tracks what the world is watching on Twitch.
 
 Every 5 minutes it takes a snapshot of every live stream with 25+ viewers (often several
 thousand streams), pushes each one through Kafka, loads it into a Postgres warehouse,
-models it with dbt, and serves a dashboard showing which games are growing, which are
-fading, and where a new streamer would find the least competition.
+models it with dbt, and serves a dashboard.
+
+Twitch's own site shows who's big *right now*. Twitch Pulse shows what happens *between*
+snapshots, which only exists because the pipeline keeps history:
+
+- **Inferred raids:** who ended their stream and sent their audience to whom. Raids aren't
+  in the public API; they're detected statistically from viewer movements.
+- **Momentum:** channels growing fastest over the last 30 minutes, and channels far above
+  their own usual audience.
+- **Event feed:** went live, ended, switched game, viewer surge, all derived by diffing
+  consecutive snapshots.
+- Plus game trends, under-served games, and a pipeline health view.
+
+## How raid detection works
+
+Periodic snapshots are turned into change events (the same idea as change data capture),
+then raids are matched from those events:
+
+1. **Trustworthy snapshots only.** `int_complete_snapshots` keeps polls that finished
+   successfully and splits them into runs at any gap over 12 minutes, so nothing is ever
+   inferred across a pipeline outage.
+2. **Endings.** A stream with 100+ viewers missing from the next *two* complete snapshots.
+   One missing snapshot could just be a dip below the 25-viewer cutoff.
+3. **Candidates.** Channels whose 5-minute gain is at least 40% of the ending stream's
+   audience and at least 10% of their own.
+4. **Noise filter.** Big channels swing by thousands on their own. Each candidate's gain
+   must be at least 3x its typical 5-minute change over the previous half hour
+   (signal-to-noise). Without this, 20K-viewer esports channels "matched" almost every
+   stream that ended.
+5. **Best match, then confidence.** Each ending is credited to one target and each target to
+   one source. *High* needs a 70%+ match, signal-to-noise 5+ and the same language. With
+   ~5,000 live channels, some channel gains a matching number by pure chance, so
+   cross-language matches with nothing else in common are labelled *low* and hidden by
+   default.
+
+The logic is pinned down with **dbt unit tests** (fixed input rows → exact expected output),
+including the outage case, the viewer-cutoff case, and the "big channel's normal swing"
+case.
 
 ```mermaid
 flowchart LR
@@ -28,7 +64,10 @@ flowchart LR
 | **Exactly-once loading** | Producer uses Kafka idempotence (`acks=all`). Consumer commits offsets only *after* the Postgres transaction commits, and the raw tables' primary keys make replays no-ops. Crash at any point → restart → no loss, no duplicates. |
 | **Bad data** | Every message is validated (schema version, types, timestamps with time zones, non-negative counts). Failures go to a dead-letter topic with the error and source offset in headers. |
 | **Schema drift** | Messages carry a `schema_version`; the original API record is kept in a `jsonb` column so new fields can be backfilled later. |
-| **Incremental transforms** | `fct_game_snapshots` is an incremental dbt model with a 1-hour lookback to absorb late-arriving data. |
+| **Incremental transforms** | `fct_game_snapshots`, `fct_stream_events` and `fct_likely_raids` are incremental dbt models with lookback windows, so late-arriving data and events that can only be confirmed later (an ending needs two missing snapshots) are re-derived idempotently with delete+insert. |
+| **Event detection** | Snapshot diffing with window functions turns state into events; completeness gating via the `poll_runs` audit table stops false "went offline" events during outages. |
+| **Testing transformation logic** | dbt unit tests feed hand-built fixtures into the event and raid models and check exact output, alongside data tests on every run. |
+| **Messy source data** | Some Twitch category names arrive HTML-encoded (`Stack &amp; Sus`); they're decoded once in staging so every downstream table is clean. |
 | **Data quality & observability** | dbt tests for grain, nulls, and accepted values; a reconciliation test that fact totals match raw totals; source freshness checks; and a `poll_runs` audit trail comparing rows published vs rows loaded. |
 | **CI** | GitHub Actions runs lint + unit tests, then spins up Postgres, loads sample data, and runs `dbt build`. |
 
@@ -38,12 +77,17 @@ flowchart LR
 raw.stream_snapshots        one row per live stream per snapshot       (loaded by consumer)
 raw.poll_runs               one row per poll + what the producer sent  (loaded by consumer)
 
-staging.stg_stream_snapshots   cleaned, typed, "unknown" game filled in
+staging.stg_stream_snapshots   cleaned, typed, channel URL + thumbnail, names decoded
 staging.stg_poll_runs
+
+intermediate.int_complete_snapshots   successful polls, numbered, split at outages
 
 marts.fct_game_snapshots    one row per game per snapshot (incremental)
 marts.mart_game_hourly      avg / peak viewers and channels per game per hour
 marts.fct_stream_sessions   one row per broadcast: main game, peak/avg viewers
+marts.fct_stream_events     went_live / went_offline / game_switch / viewer_surge (incremental)
+marts.fct_likely_raids      inferred raids with match ratio, signal-to-noise, confidence (incremental)
+marts.mart_channel_momentum 30-minute growth and "vs usual audience" per live channel
 marts.mart_pipeline_health  published vs loaded per poll (data-loss detector)
 ```
 

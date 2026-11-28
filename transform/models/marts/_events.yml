@@ -1,0 +1,119 @@
+version: 2
+
+models:
+  - name: fct_stream_events
+    description: Change events derived by diffing consecutive complete snapshots.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: event_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["went_live", "went_offline", "game_switch", "viewer_surge"]
+      - name: event_at
+        data_tests: [not_null]
+
+  - name: fct_likely_raids
+    description: Raids inferred from a stream ending while another gains a matching audience.
+    columns:
+      - name: raid_id
+        data_tests: [unique, not_null]
+      - name: confidence
+        data_tests:
+          - accepted_values:
+              values: ["high", "medium", "low"]
+
+  - name: mart_channel_momentum
+    description: Growth over 30 minutes and versus usual audience, for the latest snapshot.
+    columns:
+      - name: stream_id
+        data_tests: [unique, not_null]
+
+unit_tests:
+  - name: events_are_derived_from_snapshot_diffs
+    description: >
+      A ends (gone for 2 snapshots), B switches game and surges, C goes live. D only
+      crossed the viewer cutoff (not a real go-live), E was too small to call offline,
+      and nothing is inferred across the 45-minute outage before snapshot 5.
+    model: fct_stream_events
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_complete_snapshots')
+        rows:
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", polled_at: "2026-11-28 12:00:00+00", snapshot_seq: 1, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", polled_at: "2026-11-28 12:05:00+00", snapshot_seq: 2, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", polled_at: "2026-11-28 12:10:00+00", snapshot_seq: 3, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", snapshot_seq: 4, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000005", polled_at: "2026-11-28 13:00:00+00", snapshot_seq: 5, run_id: 2}
+      - input: ref('stg_stream_snapshots')
+        rows:
+          # A: 1000 viewers, then gone for two snapshots -> went_offline at snapshot 3
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", polled_at: "2026-11-28 12:00:00+00", stream_id: A, user_id: a, game_id: g1, game_name: X, viewer_count: 1000, started_at: "2026-11-28 10:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", polled_at: "2026-11-28 12:05:00+00", stream_id: A, user_id: a, game_id: g1, game_name: X, viewer_count: 1000, started_at: "2026-11-28 10:00:00+00"}
+          # B: switches X -> Y and jumps 200 -> 1100 at snapshot 3; gone after the outage (no event)
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", polled_at: "2026-11-28 12:00:00+00", stream_id: B, user_id: b, game_id: g1, game_name: X, viewer_count: 200, started_at: "2026-11-28 10:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", polled_at: "2026-11-28 12:05:00+00", stream_id: B, user_id: b, game_id: g1, game_name: X, viewer_count: 200, started_at: "2026-11-28 10:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", polled_at: "2026-11-28 12:10:00+00", stream_id: B, user_id: b, game_id: g2, game_name: Y, viewer_count: 1100, started_at: "2026-11-28 10:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", stream_id: B, user_id: b, game_id: g2, game_name: Y, viewer_count: 1100, started_at: "2026-11-28 10:00:00+00"}
+          # C: started at 12:07, first seen at 12:10 -> went_live
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", polled_at: "2026-11-28 12:10:00+00", stream_id: C, user_id: c, game_id: g1, game_name: X, viewer_count: 150, started_at: "2026-11-28 12:07:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", stream_id: C, user_id: c, game_id: g1, game_name: X, viewer_count: 150, started_at: "2026-11-28 12:07:00+00"}
+          # D: live since 11:00, only crossed the viewer cutoff at 12:05 -> no went_live
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", polled_at: "2026-11-28 12:05:00+00", stream_id: D, user_id: d, game_id: g1, game_name: X, viewer_count: 50, started_at: "2026-11-28 11:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", polled_at: "2026-11-28 12:10:00+00", stream_id: D, user_id: d, game_id: g1, game_name: X, viewer_count: 50, started_at: "2026-11-28 11:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", stream_id: D, user_id: d, game_id: g1, game_name: X, viewer_count: 50, started_at: "2026-11-28 11:00:00+00"}
+          # E: disappears but only had 80 viewers -> could have just dipped below cutoff
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", polled_at: "2026-11-28 12:00:00+00", stream_id: E, user_id: e, game_id: g1, game_name: X, viewer_count: 80, started_at: "2026-11-28 10:00:00+00"}
+          # G: changes game across the outage -> not comparable, no game_switch
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", stream_id: G, user_id: g, game_id: g1, game_name: X, viewer_count: 500, started_at: "2026-11-28 11:00:00+00"}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000005", polled_at: "2026-11-28 13:00:00+00", stream_id: G, user_id: g, game_id: g2, game_name: Y, viewer_count: 500, started_at: "2026-11-28 11:00:00+00"}
+    expect:
+      rows:
+        - {event_type: went_offline, stream_id: A}
+        - {event_type: game_switch, stream_id: B}
+        - {event_type: viewer_surge, stream_id: B}
+        - {event_type: went_live, stream_id: C}
+
+  - name: raid_ignores_big_channels_normal_swings
+    description: >
+      A (1000 viewers) ends after snapshot 3. D gains exactly 1000, a perfect match, but D
+      normally swings by about 800 every 5 minutes, so the jump isn't unusual (noise).
+      B gains 700 while normally moving only about 10 viewers: a clear raid. C gains 300,
+      below the 40% floor. Expect A -> B only.
+    model: fct_likely_raids
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('fct_stream_events')
+        rows:
+          - {event_id: e1, event_type: went_offline, event_at: "2026-11-28 12:15:00+00", snapshot_id: "00000000-0000-0000-0000-000000000004", prev_snapshot_id: "00000000-0000-0000-0000-000000000003", stream_id: A, user_id: a, user_name: Alpha, game_name: X, language: en, viewers_before: 1000}
+      - input: ref('int_complete_snapshots')
+        rows:
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", polled_at: "2026-11-28 12:00:00+00", snapshot_seq: 1, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", polled_at: "2026-11-28 12:05:00+00", snapshot_seq: 2, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", polled_at: "2026-11-28 12:10:00+00", snapshot_seq: 3, run_id: 1}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", polled_at: "2026-11-28 12:15:00+00", snapshot_seq: 4, run_id: 1}
+      - input: ref('stg_stream_snapshots')
+        rows:
+          # history: B is steady (+/-10), D swings by 800
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", stream_id: B, user_id: b, language: en, viewer_count: 200}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", stream_id: B, user_id: b, language: en, viewer_count: 210}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", stream_id: B, user_id: b, language: en, viewer_count: 200}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", stream_id: D, user_id: d, language: en, viewer_count: 6000}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", stream_id: D, user_id: d, language: en, viewer_count: 6800}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", stream_id: D, user_id: d, language: en, viewer_count: 6000}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000001", stream_id: C, user_id: c, language: en, viewer_count: 100}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000002", stream_id: C, user_id: c, language: en, viewer_count: 100}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", stream_id: C, user_id: c, language: en, viewer_count: 100}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000003", stream_id: A, user_id: a, language: en, viewer_count: 1000}
+          # after A ended
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", stream_id: B, user_id: b, user_name: Bravo, language: en, viewer_count: 900}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", stream_id: D, user_id: d, user_name: Delta, language: en, viewer_count: 7000}
+          - {snapshot_id: "00000000-0000-0000-0000-000000000004", stream_id: C, user_id: c, user_name: Charlie, language: en, viewer_count: 400}
+    expect:
+      rows:
+        - {source_stream_id: A, target_stream_id: B, viewer_gain: 700, confidence: high}

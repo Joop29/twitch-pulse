@@ -1,0 +1,14 @@
+version: 2
+
+models:
+  - name: int_complete_snapshots
+    description: >
+      Successfully completed snapshots in order, split into runs at any gap longer than
+      12 minutes so events are never inferred across a pipeline outage.
+    columns:
+      - name: snapshot_id
+        data_tests: [unique, not_null]
+      - name: snapshot_seq
+        data_tests: [unique, not_null]
+      - name: run_id
+        data_tests: [not_null]

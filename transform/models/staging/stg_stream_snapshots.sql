@@ -11,12 +11,15 @@ select
     replace(replace(payload ->> 'thumbnail_url', '{width}', '440'), '{height}', '248')
                                                           as thumbnail_url,
     coalesce(game_id, 'unknown')                          as game_id,
-    coalesce(game_name, 'Unknown')                        as game_name,
+    -- the Helix API returns some category names HTML-encoded ("Stack &amp; Sus")
+    coalesce(replace(game_name, '&amp;', '&'), 'Unknown') as game_name,
     title,
     viewer_count,
     started_at,
     round(extract(epoch from (polled_at - started_at)) / 60.0)::int as minutes_live,
     language,
-    tags,
+    -- comma-separated text rather than text[]: simpler downstream, and dbt unit-test
+    -- fixtures can't cast Postgres array columns
+    array_to_string(tags, ', ')                           as tags,
     is_mature
 from {{ source('raw', 'stream_snapshots') }}
