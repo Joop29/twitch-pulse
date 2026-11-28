@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
+import time
+from datetime import UTC, datetime
 
 import pandas as pd
 import plotly.express as px
@@ -16,6 +19,9 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql+psycopg://twitch:twitch@localhost:5432/twitch"
 )
+KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:19092")
+COMMANDS_TOPIC = os.environ.get("COMMANDS_TOPIC", "twitch.commands")
+POLL_MINUTES = 3
 FOCUS_GAMES = ["Teamfight Tactics", "League of Legends"]
 
 # --- Palette ----------------------------------------------------------------------
@@ -173,6 +179,78 @@ def safe_query(sql: str, **params) -> pd.DataFrame | None:
         return None
 
 
+def scalar_now(sql: str):
+    """Uncached single value, for freshness checks. None on any database error."""
+    try:
+        with get_engine().connect() as conn:
+            value = conn.execute(text(sql)).scalar()
+        return pd.Timestamp(value) if value is not None else None
+    except (ProgrammingError, OperationalError):
+        return None
+
+
+def latest_modeled_snapshot():
+    return scalar_now("select max(polled_at) from marts.fct_game_snapshots")
+
+
+def latest_raw_snapshot():
+    return scalar_now("select max(polled_at) from raw.poll_runs")
+
+
+@st.cache_resource
+def get_kafka_producer():
+    from confluent_kafka import Producer
+
+    return Producer({"bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS, "client.id": "dashboard"})
+
+
+def request_refresh() -> bool:
+    """Ask the poller for a snapshot now. Same message format as twitch_pulse.messages."""
+    message = {
+        "schema_version": 1,
+        "command": "refresh",
+        "requested_by": "dashboard",
+        "requested_at": datetime.now(UTC).isoformat(),
+    }
+    try:
+        producer = get_kafka_producer()
+        producer.produce(COMMANDS_TOPIC, value=json.dumps(message).encode())
+        return producer.flush(5) == 0
+    except Exception:  # broker down, bad config: report rather than crash the page
+        return False
+
+
+def run_refresh(shown_at) -> None:
+    """Send a refresh command, then follow the snapshot through the pipeline."""
+    raw_before = latest_raw_snapshot()
+    if not request_refresh():
+        st.error("Couldn't reach Kafka to request an update. Is the `redpanda` container running?")
+        return
+    with st.status("Asking the poller for a fresh snapshot…", expanded=True) as status:
+        deadline = time.monotonic() + 120
+        got_raw = False
+        while time.monotonic() < deadline:
+            time.sleep(2)
+            if not got_raw:
+                raw_now = latest_raw_snapshot()
+                if raw_now is not None and (raw_before is None or raw_now > raw_before):
+                    got_raw = True
+                    st.write("✓ Snapshot taken from Twitch and loaded through Kafka")
+                    status.update(label="Rebuilding the models with dbt…")
+            modeled = latest_modeled_snapshot()
+            if modeled is not None and (shown_at is None or modeled > shown_at):
+                st.write("✓ Models rebuilt")
+                status.update(label="Up to date", state="complete")
+                st.session_state["just_refreshed"] = True
+                query.clear()
+                st.rerun()
+        status.update(label="No new snapshot yet", state="error")
+    st.warning(
+        "The poller didn't take a new snapshot. It skips requests within a minute of its last "
+        "poll (the data is already that fresh). Otherwise check `docker compose logs producer`."
+    )
+
+
 # --- Formatting helpers -------------------------------------------------------------
 
 
@@ -274,28 +352,53 @@ def channel_card(rank: int, row, delta: str = "") -> str:
 
 # --- Header -------------------------------------------------------------------------
 
-st.markdown(
-    """
+latest = safe_query("select max(polled_at) as polled_at from marts.fct_game_snapshots")
+has_data = not (latest is None or latest.empty or pd.isna(latest.loc[0, "polled_at"]))
+latest_at = pd.Timestamp(latest.loc[0, "polled_at"]) if has_data else None
+
+head_left, head_right = st.columns([5, 1], vertical_alignment="center")
+with head_left:
+    st.markdown(
+        f"""
 <div class="tp-hero">
   <h1>Twitch <span>Pulse</span></h1>
   <span class="tp-live"><span class="tp-dot"></span>Live</span>
 </div>
-<p class="tp-sub">What the world is watching, snapshotted every 5 minutes
+<p class="tp-sub">What the world is watching, snapshotted every {POLL_MINUTES} minutes
 · Twitch API → Kafka → Postgres → dbt</p>
 """,
-    unsafe_allow_html=True,
-)
+        unsafe_allow_html=True,
+    )
+with head_right:
+    update_clicked = st.button(
+        "⟳  Update now", type="primary", use_container_width=True,
+        help="Take a fresh snapshot from Twitch right now (at most once a minute).",
+    )
 
-latest = safe_query("select max(polled_at) as polled_at from marts.fct_game_snapshots")
-if latest is None or latest.empty or pd.isna(latest.loc[0, "polled_at"]):
+if st.session_state.pop("just_refreshed", False):
+    st.toast("Updated with a fresh snapshot", icon="✅")
+if update_clicked:
+    run_refresh(latest_at)
+
+
+@st.fragment(run_every=30)
+def auto_refresh(shown_at) -> None:
+    """Every 30s, reload the page if a newer snapshot has been modeled."""
+    newest = latest_modeled_snapshot()
+    if newest is not None and (shown_at is None or newest > shown_at):
+        query.clear()
+        st.rerun(scope="app")
+
+
+auto_refresh(latest_at)
+
+if not has_data:
     st.info(
-        "No data yet. The poller takes a snapshot every 5 minutes and dbt rebuilds the "
-        "models right after, so the first numbers show up within about 10 minutes of "
-        "`docker compose up`. Refresh this page to check again."
+        f"No data yet. The poller takes a snapshot every {POLL_MINUTES} minutes and dbt "
+        "rebuilds the models as soon as it lands. This page updates itself when the first "
+        "numbers arrive, or press **Update now**."
     )
     st.stop()
-
-latest_at = latest.loc[0, "polled_at"]
 now_games = query(
     """
     select game_name, total_viewers, live_channels, viewers_per_channel,
@@ -313,7 +416,8 @@ kpis = [
     ("Watching now", short(now_games.total_viewers.sum()), "across tracked streams"),
     ("Live channels", f"{now_games.live_channels.sum():,}", "with 25+ viewers"),
     ("#1 game", html.escape(str(top_game.game_name)), f"{short(top_game.total_viewers)} viewers"),
-    ("Last snapshot", f"{age_minutes:.0f} min ago", pd.Timestamp(latest_at).strftime("%H:%M UTC")),
+    ("Last snapshot", f"{age_minutes:.0f} min ago",
+     f"{pd.Timestamp(latest_at).strftime('%H:%M UTC')} · auto-updates every {POLL_MINUTES} min"),
 ]
 st.markdown(
     '<div class="tp-kpis">'

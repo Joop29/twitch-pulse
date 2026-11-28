@@ -16,6 +16,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 REQUIRED_STREAM_FIELDS = ("id", "user_id", "user_login", "viewer_count", "started_at")
 POLL_STATUSES = {"success", "partial", "failed"}
+COMMANDS = {"refresh"}
 
 
 class InvalidMessage(ValueError):
@@ -55,6 +56,15 @@ def poll_run_message(
         "pages_fetched": pages_fetched,
         "duplicates_dropped": duplicates_dropped,
         "error": error,
+    }
+
+
+def command_message(command: str, requested_by: str, requested_at: datetime) -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": command,
+        "requested_by": requested_by,
+        "requested_at": requested_at.isoformat(),
     }
 
 
@@ -172,6 +182,25 @@ def parse_snapshot(value: bytes | None) -> SnapshotRow:
         tags=[str(t) for t in tags],
         is_mature=bool(stream.get("is_mature", False)),
         payload=stream,
+    )
+
+
+@dataclass(frozen=True)
+class Command:
+    command: str
+    requested_by: str
+    requested_at: datetime
+
+
+def parse_command(value: bytes | None) -> Command:
+    msg = _load(value)
+    command = msg.get("command")
+    if command not in COMMANDS:
+        raise InvalidMessage(f"unknown command: {command!r}")
+    return Command(
+        command=command,
+        requested_by=_optional_str(msg.get("requested_by")) or "unknown",
+        requested_at=_timestamp(msg.get("requested_at"), "requested_at"),
     )
 
 

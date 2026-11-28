@@ -2,7 +2,7 @@
 
 A streaming data pipeline that tracks what the world is watching on Twitch.
 
-Every 5 minutes it takes a snapshot of every live stream with 25+ viewers (often several
+Every 3 minutes (or on demand) it takes a snapshot of every live stream with 25+ viewers (often several
 thousand streams), pushes each one through Kafka, loads it into a Postgres warehouse,
 models it with dbt, and serves a dashboard.
 
@@ -45,14 +45,24 @@ case.
 
 ```mermaid
 flowchart LR
-    A[Twitch Helix API] -->|poll every 5 min| B[Producer<br/>Python]
+    A[Twitch Helix API] -->|poll every 3 min| B[Producer<br/>Python]
     B -->|twitch.stream_snapshots<br/>twitch.poll_runs| C[(Redpanda<br/>Kafka API)]
     C --> D[Consumer<br/>Python]
     D -->|invalid messages| E[twitch.dead_letter]
     D -->|idempotent upsert| F[(Postgres<br/>raw schema)]
-    F --> G[dbt<br/>staging → marts<br/>+ data tests]
+    F -->|new snapshot complete| G[dbt<br/>staging → marts<br/>+ data tests]
     G --> H[Streamlit dashboard]
+    H -.->|Update now:<br/>twitch.commands| C
+    C -.-> B
 ```
+
+**Freshness end to end:** the producer polls every 3 minutes, or immediately when someone
+presses **Update now** (the dashboard publishes a `refresh` command to the
+`twitch.commands` Kafka topic; the producer ignores requests within 60 seconds of its last
+poll to protect the API rate limit). dbt doesn't run on a timer: `transform/run_loop.py`
+watches `raw.poll_runs`, waits until every row of the new snapshot has loaded, then
+rebuilds, so data reaches the dashboard about 15 seconds after it leaves Twitch. The
+dashboard checks every 30 seconds and reloads itself when a newer snapshot exists.
 
 ## What this project demonstrates
 
@@ -114,7 +124,7 @@ docker compose up -d --build
 | <http://localhost:8080> | Redpanda Console: browse topics and messages |
 | `localhost:5432` | Postgres (user/password `twitch`) for any SQL client |
 
-The first snapshot lands within seconds; the dashboard fills in after dbt's first run (up to 10 minutes). Follow along with:
+The first snapshot lands within seconds and the dashboard fills in about 15 seconds later. Follow along with:
 ```powershell
 docker compose logs -f producer consumer transform
 ```
@@ -156,7 +166,7 @@ dashboard/      Streamlit app
 ```
 
 ## Roadmap ideas
-- **Orchestration:** replace the dbt loop with Dagster or Airflow (schedules, retries, lineage UI)
+- **Orchestration:** replace the dbt runner with Dagster or Airflow sensors (retries, lineage UI)
 - **Data lake:** also write raw messages to Parquet in MinIO/S3, partitioned by date
 - **Schema Registry:** move from JSON to Avro/Protobuf with Redpanda's schema registry
 - **Enrichment:** join TFT patch dates (Riot API / Data Dragon) to see if patches move viewership

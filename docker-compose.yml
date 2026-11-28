@@ -87,23 +87,15 @@ services:
     restart: unless-stopped
 
   # --- Transformation ----------------------------------------------------------
-  # Runs dbt (source freshness + build) on a loop.
+  # Runs dbt as soon as each new snapshot has fully landed (plus a slow fallback).
   transform:
     build: ./transform
     environment:
       <<: *postgres-env
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      DBT_INTERVAL_SECONDS: ${DBT_INTERVAL_SECONDS:-600}
-    command:
-      - sh
-      - -c
-      - |
-        while true; do
-          dbt source freshness || echo "source freshness reported a problem"
-          dbt build || echo "dbt build failed"
-          sleep $${DBT_INTERVAL_SECONDS}
-        done
+      DBT_CHECK_SECONDS: "10"
+      DBT_INTERVAL_SECONDS: "900"
     depends_on:
       postgres:
         condition: service_healthy
@@ -115,10 +107,15 @@ services:
     build: ./dashboard
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-twitch}:${POSTGRES_PASSWORD:-twitch}@postgres:5432/${POSTGRES_DB:-twitch}
+      # The "Update now" button sends a refresh command to the producer through Kafka.
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      COMMANDS_TOPIC: twitch.commands
     ports:
       - "8501:8501"
     depends_on:
       postgres:
+        condition: service_healthy
+      redpanda:
         condition: service_healthy
     restart: unless-stopped
 

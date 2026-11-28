@@ -17,10 +17,14 @@ class Settings:
     snapshots_topic: str = "twitch.stream_snapshots"
     poll_runs_topic: str = "twitch.poll_runs"
     dlq_topic: str = "twitch.dead_letter"
+    commands_topic: str = "twitch.commands"
 
     twitch_client_id: str = ""
     twitch_client_secret: str = ""
-    poll_interval_seconds: int = 300
+    poll_interval_seconds: int = 180
+    # On-demand refreshes are ignored if the last poll started less than this long ago,
+    # so a button can't hammer the Twitch API.
+    min_refresh_gap_seconds: int = 60
     min_viewers: int = 25
     max_pages: int = 100
 
@@ -36,6 +40,10 @@ class Settings:
             snapshots_topic=_env("SNAPSHOTS_TOPIC", d.snapshots_topic),
             poll_runs_topic=_env("POLL_RUNS_TOPIC", d.poll_runs_topic),
             dlq_topic=_env("DLQ_TOPIC", d.dlq_topic),
+            commands_topic=_env("COMMANDS_TOPIC", d.commands_topic),
+            min_refresh_gap_seconds=int(
+                _env("MIN_REFRESH_GAP_SECONDS", str(d.min_refresh_gap_seconds))
+            ),
             twitch_client_id=_env("TWITCH_CLIENT_ID", ""),
             twitch_client_secret=_env("TWITCH_CLIENT_SECRET", ""),
             poll_interval_seconds=int(_env("POLL_INTERVAL_SECONDS", str(d.poll_interval_seconds))),

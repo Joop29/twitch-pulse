@@ -10,4 +10,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-CMD ["dbt", "build"]
+# Rebuilds the models whenever a new snapshot has fully landed (see run_loop.py).
+CMD ["python", "run_loop.py"]

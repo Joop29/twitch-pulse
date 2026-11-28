@@ -1,4 +1,7 @@
-"""Poll Twitch on a fixed interval and publish each live stream to Kafka.
+"""Poll Twitch on a fixed interval (or on request) and publish each live stream to Kafka.
+
+On-demand refreshes arrive as messages on the commands topic (the dashboard's
+"Update now" button sends them).
 
 Each poll is a "snapshot": every stream in it shares one snapshot_id and polled_at.
 After the snapshot, a summary message goes to the poll-runs topic so the warehouse
@@ -18,11 +21,17 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from confluent_kafka import Producer
+from confluent_kafka import Consumer, Producer
 
 from .config import Settings
 from .kafka_admin import ensure_topics
-from .messages import encode, poll_run_message, snapshot_message
+from .messages import (
+    InvalidMessage,
+    encode,
+    parse_command,
+    poll_run_message,
+    snapshot_message,
+)
 from .twitch_client import FetchStats, TwitchAPIError, TwitchClient
 
 log = logging.getLogger("twitch_pulse.producer")
@@ -98,6 +107,50 @@ def run_once(
     return run
 
 
+def wait_for_next_poll(
+    commands,
+    stop: threading.Event,
+    next_run: float,
+    last_poll_started: float,
+    min_gap_seconds: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """Block until the next scheduled poll, an accepted refresh request, or shutdown.
+
+    Returns "schedule", "refresh" or "stop". Refresh requests arriving within
+    min_gap_seconds of the last poll are dropped: the data is already that fresh, and
+    it keeps a button from hammering the Twitch API.
+    """
+    while not stop.is_set():
+        remaining = next_run - clock()
+        if remaining <= 0:
+            return "schedule"
+        msg = commands.poll(min(remaining, 1.0))
+        if msg is None:
+            continue
+        if msg.error():
+            log.warning("commands topic error: %s", msg.error())
+            continue
+        try:
+            command = parse_command(msg.value())
+        except InvalidMessage as exc:
+            log.warning("ignoring invalid command: %s", exc)
+            continue
+        since_last = clock() - last_poll_started
+        if since_last < min_gap_seconds:
+            log.info(
+                "refresh requested by %s, but the last poll started %.0fs ago (minimum %ds); "
+                "data is already fresh",
+                command.requested_by,
+                since_last,
+                min_gap_seconds,
+            )
+            continue
+        log.info("refresh requested by %s: polling now", command.requested_by)
+        return "refresh"
+    return "stop"
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings.from_env()
@@ -117,19 +170,29 @@ def main() -> int:
         }
     )
     client = TwitchClient(settings.twitch_client_id, settings.twitch_client_secret)
+    # Listens for "refresh now" commands. "latest" = ignore requests made while we were down.
+    commands = Consumer(
+        {
+            "bootstrap.servers": settings.kafka_bootstrap_servers,
+            "group.id": "twitch-poller-commands",
+            "auto.offset.reset": "latest",
+            "enable.auto.commit": True,
+        }
+    )
+    commands.subscribe([settings.commands_topic])
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
 
     log.info(
-        "polling every %ds (min_viewers=%d, max_pages=%d)",
+        "polling every %ds or on request (min_viewers=%d, max_pages=%d)",
         settings.poll_interval_seconds,
         settings.min_viewers,
         settings.max_pages,
     )
-    next_run = time.monotonic()
     while not stop.is_set():
+        started = time.monotonic()
         run = run_once(client, producer, settings)
         log.info(
             "snapshot %s: status=%s streams=%d pages=%d duplicates_dropped=%d",
@@ -139,10 +202,17 @@ def main() -> int:
             run["pages_fetched"],
             run["duplicates_dropped"],
         )
-        # Keep a steady cadence; if a poll overran, start the next one right away.
-        next_run = max(next_run + settings.poll_interval_seconds, time.monotonic())
-        stop.wait(max(0.0, next_run - time.monotonic()))
+        # Next scheduled poll is one interval after this one started (an on-demand
+        # refresh resets the cadence). If a poll overran, the next starts right away.
+        wait_for_next_poll(
+            commands,
+            stop,
+            next_run=started + settings.poll_interval_seconds,
+            last_poll_started=started,
+            min_gap_seconds=settings.min_refresh_gap_seconds,
+        )
 
+    commands.close()
     producer.flush(10)
     log.info("producer stopped")
     return 0
