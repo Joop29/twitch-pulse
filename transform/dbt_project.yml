@@ -1,0 +1,19 @@
+name: twitch_pulse
+version: "1.0.0"
+config-version: 2
+profile: twitch_pulse
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+target-path: target
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  twitch_pulse:
+    staging:
+      +schema: staging
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table

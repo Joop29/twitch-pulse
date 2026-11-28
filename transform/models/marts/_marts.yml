@@ -1,0 +1,36 @@
+version: 2
+
+models:
+  - name: fct_game_snapshots
+    description: One row per game per snapshot. Grain is (snapshot_id, game_id).
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: game_id
+        data_tests: [not_null]
+      - name: total_viewers
+        data_tests: [not_null]
+      - name: live_channels
+        data_tests: [not_null]
+
+  - name: mart_game_hourly
+    description: Average and peak viewership per game per hour.
+    columns:
+      - name: polled_hour
+        data_tests: [not_null]
+      - name: game_id
+        data_tests: [not_null]
+
+  - name: fct_stream_sessions
+    description: One row per broadcast, with its main game and viewer stats.
+    columns:
+      - name: stream_id
+        data_tests: [unique, not_null]
+      - name: main_game
+        data_tests: [not_null]
+
+  - name: mart_pipeline_health
+    description: Per-poll comparison of rows published vs rows loaded.
+    columns:
+      - name: snapshot_id
+        data_tests: [unique, not_null]

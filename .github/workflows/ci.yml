@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ingestion:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ingestion
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
+
+  dbt:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: twitch
+          POSTGRES_PASSWORD: twitch
+          POSTGRES_DB: twitch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U twitch"
+          --health-interval 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r transform/requirements.txt
+      - name: Create raw tables and load sample data
+        env:
+          PGPASSWORD: twitch
+        run: |
+          psql -h localhost -U twitch -d twitch -f warehouse/init.sql
+          psql -h localhost -U twitch -d twitch -f warehouse/sample_data.sql
+      - name: dbt build (models + tests)
+        working-directory: transform
+        env:
+          DBT_PROFILES_DIR: .
+        run: dbt build

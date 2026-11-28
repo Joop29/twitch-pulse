@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: Landing tables written by the Kafka consumer.
+    loaded_at_field: polled_at
+    freshness:
+      warn_after: {count: 15, period: minute}
+      error_after: {count: 60, period: minute}
+    tables:
+      - name: stream_snapshots
+        description: One row per live stream per snapshot (poll).
+      - name: poll_runs
+        description: One row per poll, written by the producer after each snapshot.

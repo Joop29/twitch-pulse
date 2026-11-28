@@ -1,0 +1,124 @@
+name: twitch-pulse
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: ${POSTGRES_USER:-twitch}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-twitch}
+  POSTGRES_DB: ${POSTGRES_DB:-twitch}
+
+services:
+  # --- Message broker (Kafka-compatible) -------------------------------------
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --smp=1
+      - --memory=1G
+      - --mode=dev-container
+      - --default-log-level=warn
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # Web UI for browsing topics and messages: http://localhost:8080
+  console:
+    image: docker.redpanda.com/redpandadata/console:v2.7.2
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8080:8080"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+
+  # --- Warehouse ---------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    environment: *postgres-env
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./warehouse/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # --- Ingestion ---------------------------------------------------------------
+  # Polls the Twitch Helix API every POLL_INTERVAL_SECONDS and publishes one
+  # message per live stream to the twitch.stream_snapshots topic.
+  producer:
+    build: ./ingestion
+    command: ["python", "-m", "twitch_pulse.producer"]
+    env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Reads from Kafka and loads into raw.* tables in Postgres.
+  consumer:
+    build: ./ingestion
+    command: ["python", "-m", "twitch_pulse.consumer"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      DATABASE_URL: postgresql://${POSTGRES_USER:-twitch}:${POSTGRES_PASSWORD:-twitch}@postgres:5432/${POSTGRES_DB:-twitch}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- Transformation ----------------------------------------------------------
+  # Runs dbt (source freshness + build) on a loop.
+  transform:
+    build: ./transform
+    environment:
+      <<: *postgres-env
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      DBT_INTERVAL_SECONDS: ${DBT_INTERVAL_SECONDS:-600}
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          dbt source freshness || echo "source freshness reported a problem"
+          dbt build || echo "dbt build failed"
+          sleep $${DBT_INTERVAL_SECONDS}
+        done
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- Serving -----------------------------------------------------------------
+  # Streamlit dashboard: http://localhost:8501
+  dashboard:
+    build: ./dashboard
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-twitch}:${POSTGRES_PASSWORD:-twitch}@postgres:5432/${POSTGRES_DB:-twitch}
+    ports:
+      - "8501:8501"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redpanda-data:
+  postgres-data:

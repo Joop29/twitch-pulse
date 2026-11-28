@@ -1,0 +1,24 @@
+version: 2
+
+models:
+  - name: stg_stream_snapshots
+    description: Cleaned stream snapshots. Missing games are labelled "unknown".
+    columns:
+      - name: snapshot_id
+        data_tests: [not_null]
+      - name: stream_id
+        data_tests: [not_null]
+      - name: game_id
+        data_tests: [not_null]
+      - name: viewer_count
+        data_tests: [not_null]
+
+  - name: stg_poll_runs
+    description: One row per poll with what the producer reported.
+    columns:
+      - name: snapshot_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ["success", "partial", "failed"]
