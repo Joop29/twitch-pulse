@@ -251,7 +251,7 @@ def channel_card(rank: int, row, delta: str = "") -> str:
         )
     else:
         media = '<div class="tp-placeholder">No preview</div>'
-    return f"""
+    card = f"""
 <a class="tp-card" href="{url}" target="_blank" rel="noopener noreferrer"
    title="Open {html.escape(row.user_name)} on Twitch">
   <div class="tp-thumb">
@@ -267,6 +267,9 @@ def channel_card(rank: int, row, delta: str = "") -> str:
     <div class="tp-title">{html.escape(row.title or "")}</div>
   </div>
 </a>"""
+    # Markdown ends an HTML block at the first blank line (e.g. an empty badge slot) and
+    # shows the rest as text, so emit each card as a single line.
+    return "".join(line.strip() for line in card.splitlines())
 
 
 # --- Header -------------------------------------------------------------------------
