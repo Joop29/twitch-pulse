@@ -10,6 +10,7 @@
         materialized='incremental',
         unique_key=['snapshot_id', 'game_id'],
         incremental_strategy='delete+insert',
+        on_schema_change='append_new_columns',
         indexes=[{'columns': ['polled_at']}, {'columns': ['game_id', 'polled_at']}],
     )
 }}
@@ -49,6 +50,7 @@ select
     count(*)                                                        as live_channels,
     round(sum(viewer_count)::numeric / count(*), 1)                 as viewers_per_channel,
     max(case when channel_rank = 1 then user_name end)              as top_channel,
+    max(case when channel_rank = 1 then channel_url end)            as top_channel_url,
     max(case when channel_rank = 1 then viewer_count end)           as top_channel_viewers,
     -- Share of the game's audience held by its biggest channel (1.0 = one streamer owns it)
     round(

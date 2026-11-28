@@ -34,6 +34,7 @@ select
     max(s.user_id)                          as user_id,
     max(s.user_login)                       as user_login,
     max(s.user_name)                        as user_name,
+    max(s.channel_url)                      as channel_url,
     m.main_game,
     count(distinct s.game_id)               as games_played,
     min(s.started_at)                       as started_at,

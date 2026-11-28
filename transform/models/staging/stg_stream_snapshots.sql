@@ -6,6 +6,10 @@ select
     user_id,
     lower(user_login)                                     as user_login,
     coalesce(user_name, user_login)                       as user_name,
+    'https://www.twitch.tv/' || lower(user_login)         as channel_url,
+    -- Twitch gives a template like ...-{width}x{height}.jpg; fill in a 16:9 card size
+    replace(replace(payload ->> 'thumbnail_url', '{width}', '440'), '{height}', '248')
+                                                          as thumbnail_url,
     coalesce(game_id, 'unknown')                          as game_id,
     coalesce(game_name, 'Unknown')                        as game_name,
     title,
