@@ -18,6 +18,7 @@ services:
       - --memory=1G
       - --mode=dev-container
       - --default-log-level=warn
+    restart: unless-stopped
     ports:
       - "19092:19092"
     volumes:
@@ -34,6 +35,7 @@ services:
     image: docker.redpanda.com/redpandadata/console:v2.7.2
     environment:
       KAFKA_BROKERS: redpanda:9092
+    restart: unless-stopped
     ports:
       - "8080:8080"
     depends_on:
@@ -44,6 +46,7 @@ services:
   postgres:
     image: postgres:16
     environment: *postgres-env
+    restart: unless-stopped
     ports:
       - "5432:5432"
     volumes:
